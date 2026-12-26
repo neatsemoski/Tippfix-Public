@@ -19,6 +19,13 @@ Lokale Rechtschreib- und Satzkorrektur-App in Rust für **macOS** und **Windows 
 
 *(Lokale `.gguf`-Modelle und `llama.cpp`-Binaries sind nicht Teil dieses Repositories.)*
 
+## Wichtige Voraussetzung: System-Schreibhilfen deaktivieren
+
+Damit sich Betriebssystem und Tippfix beim Tippen nicht gegenseitig überschreiben, sollten die eingebauten Autokorrekturen deaktiviert sein:
+
+- **macOS:** Systemeinstellungen → Tastatur → Texteingabe → *Bearbeiten…* → **Rechtschreibung automatisch korrigieren** ausschalten (empfohlen auch: automatische Großschreibung und Punkt nach doppeltem Leerzeichen deaktivieren).
+- **Windows 11:** Einstellungen → Zeit und Sprache → Eingabe → **Falsch geschriebene Wörter automatisch korrigieren** und **Falsch geschriebene Wörter hervorheben** ausschalten.
+
 ## Build & Installation
 
 ### macOS

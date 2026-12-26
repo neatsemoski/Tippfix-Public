@@ -4,6 +4,9 @@
 
 Alles läuft lokal. Das KI-Programm hört nur auf `127.0.0.1`, die App öffnet sonst keine Verbindung.
 
+> **Wichtige Voraussetzung:** Systemeigene Schreibhilfen deaktivieren, damit sich Windows und Tippfix nicht gegenseitig überschreiben:  
+> **Einstellungen → Zeit und Sprache → Eingabe → „Falsch geschriebene Wörter automatisch korrigieren“ und „Falsch geschriebene Wörter hervorheben“ ausschalten.**
+
 ## 1. Was auf dem Windows-PC installiert werden muss (mit deinem OK)
 
 | Programm | Wozu | Größe |
