@@ -1,6 +1,7 @@
 # Build-Ausgabe (neu erzeugbar)
 app/target/
 core/target/
+dist/
 # Modelle (17 GB): getrennt gesichert, mit Prüfsumme (siehe Backup-LIESMICH)
 models/
 .DS_Store

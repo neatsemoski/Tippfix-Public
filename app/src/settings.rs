@@ -215,3 +215,95 @@ pub fn add_user_word(word: &str) {
         let _ = writeln!(f, "{word}");
     }
 }
+
+/// Legt den Daten- und Modellordner im Nutzerverzeichnis an, falls noch nicht vorhanden.
+pub fn ensure_home_dirs() {
+    let dir = home();
+    let _ = std::fs::create_dir_all(dir.join("models"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Liefert unter macOS `<App>.app/Contents/Resources`, sofern die App aus einem Bundle läuft.
+#[cfg(target_os = "macos")]
+fn bundle_resources() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let resources = exe.parent()?.parent()?.join("Resources");
+    resources.is_dir().then_some(resources)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bundle_resources() -> Option<PathBuf> {
+    None
+}
+
+fn resolve_data_dir(home_dir: &std::path::Path, resources: Option<&std::path::Path>) -> PathBuf {
+    let user_data = home_dir.join("data");
+    if user_data.join("vocab.tsv").is_file() {
+        return user_data;
+    }
+    if let Some(res) = resources {
+        let bundled = res.join("data");
+        if bundled.join("vocab.tsv").is_file() {
+            return bundled;
+        }
+    }
+    user_data
+}
+
+fn resolve_llama_bin(home_dir: &std::path::Path, resources: Option<&std::path::Path>, bin_name: &str) -> PathBuf {
+    let user_bin = home_dir.join("llama").join(bin_name);
+    if user_bin.is_file() {
+        return user_bin;
+    }
+    if let Some(res) = resources {
+        let bundled = res.join("llama").join(bin_name);
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
+    user_bin
+}
+
+/// Wörterbuch-Ordner: zuerst im Nutzer-Datenordner, sonst im macOS-App-Bundle (`Contents/Resources/data`).
+pub fn data_dir() -> PathBuf {
+    let res = bundle_resources();
+    resolve_data_dir(&home(), res.as_deref())
+}
+
+/// Pfad zu `llama-server`: zuerst im Nutzer-Datenordner, sonst im macOS-App-Bundle (`Contents/Resources/llama`).
+pub fn llama_bin() -> PathBuf {
+    let bin_name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    let res = bundle_resources();
+    resolve_llama_bin(&home(), res.as_deref(), bin_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_data_dir, resolve_llama_bin};
+
+    #[test]
+    fn falls_back_to_bundle_resources_when_user_dir_is_empty() {
+        let base = std::env::temp_dir().join(format!("tippfix-res-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let user_home = base.join("home");
+        let res = base.join("Resources");
+        std::fs::create_dir_all(res.join("data")).unwrap();
+        std::fs::create_dir_all(res.join("llama")).unwrap();
+        std::fs::write(res.join("data/vocab.tsv"), "de\thallo\t10\n").unwrap();
+        std::fs::write(res.join("llama/llama-server"), "bin").unwrap();
+
+        assert_eq!(resolve_data_dir(&user_home, Some(&res)), res.join("data"));
+        assert_eq!(resolve_llama_bin(&user_home, Some(&res), "llama-server"), res.join("llama/llama-server"));
+
+        // Sobald im Nutzerordner eigene Dateien liegen, haben sie Vorrang.
+        std::fs::create_dir_all(user_home.join("data")).unwrap();
+        std::fs::write(user_home.join("data/vocab.tsv"), "de\tcustom\t10\n").unwrap();
+        assert_eq!(resolve_data_dir(&user_home, Some(&res)), user_home.join("data"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

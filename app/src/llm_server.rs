@@ -139,7 +139,7 @@ pub fn start() -> Result<(Option<Child>, Option<String>), String> {
         return Ok((None, None));
     }
     ensure_port_available(PORT)?;
-    let bin = home().join("llama").join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
+    let bin = crate::settings::llama_bin();
     let model = model_file().ok_or("kein KI-Modell im Ordner models")?;
     let model_name = model.file_name().map(|n| n.to_string_lossy().into_owned());
     let mut command = Command::new(&bin);

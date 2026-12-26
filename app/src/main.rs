@@ -394,8 +394,8 @@ fn main() {
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 
-    let home = settings::home();
-    let engine = match Engine::load(&home.join("data")) {
+    settings::ensure_home_dirs();
+    let engine = match Engine::load(&settings::data_dir()) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("Wörterbücher fehlen: {e}");
