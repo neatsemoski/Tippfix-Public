@@ -114,6 +114,7 @@ const DEFAULT_EXCLUDED: &[&str] = &[
     "teamviewer.exe",
     "anydesk.exe",
     "tippfix.exe",
+    "<elevated>",
 ];
 
 #[cfg(target_os = "macos")]
@@ -186,7 +187,11 @@ impl Settings {
     }
 
     pub fn is_excluded(&self, bundle: &str) -> bool {
-        self.excluded.iter().any(|e| if e.ends_with('.') { bundle.starts_with(e.as_str()) } else { bundle == e })
+        bundle == "<elevated>"
+            || self
+                .excluded
+                .iter()
+                .any(|e| if e.ends_with('.') { bundle.starts_with(e.as_str()) } else { bundle == e })
     }
 }
 
@@ -283,7 +288,15 @@ pub fn llama_bin() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_data_dir, resolve_llama_bin};
+    use super::{resolve_data_dir, resolve_llama_bin, Settings};
+
+    #[test]
+    fn elevated_windows_are_always_excluded() {
+        let mut s = Settings::load();
+        s.excluded.clear();
+        assert!(s.is_excluded("<elevated>"));
+        assert!(!s.is_excluded("notepad.exe"));
+    }
 
     #[test]
     fn falls_back_to_bundle_resources_when_user_dir_is_empty() {

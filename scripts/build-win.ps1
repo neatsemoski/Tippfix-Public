@@ -41,9 +41,13 @@ if (-not (Get-ChildItem "$Data\models" -Filter *.gguf -ErrorAction SilentlyConti
 }
 
 Write-Host "3/4 App installieren: $Prog"
-Get-Process -Name Tippfix -ErrorAction SilentlyContinue | Stop-Process -Force
-Get-Process -Name llama-server -ErrorAction SilentlyContinue |
-    Where-Object { $_.Path -like "$Data\*" } | Stop-Process -Force
+$running = @(Get-Process -Name Tippfix -ErrorAction SilentlyContinue) +
+    @(Get-Process -Name llama-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Data\*" })
+if ($running.Count -gt 0) {
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    $running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+}
 New-Item -ItemType Directory -Force -Path $Prog | Out-Null
 Copy-Item (Join-Path $Root "app\target\release\tippfix.exe") (Join-Path $Prog "Tippfix.exe") -Force
 

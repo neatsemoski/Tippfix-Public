@@ -1,8 +1,4 @@
 //! Windows: Tastatur mitlesen (Low-Level-Hook), Tasten selbst tippen, aktive App, Passwortfelder.
-//!
-//! ACHTUNG: Dieser Code wurde auf dem Mac geschrieben. Er besteht die Typprüfung für Windows
-//! (`cargo check --target x86_64-pc-windows-msvc`), wurde aber noch NIE auf Windows gebaut oder
-//! ausprobiert. Verhalten (Hook, Tasten senden, Passwortfeld-Erkennung) ist deshalb ungetestet.
 
 pub use crate::keys::{KeyEvent, Kind, Raw, TapAnswer};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,9 +115,10 @@ pub fn frontmost_bundle_id() -> String {
         if pid == 0 {
             return String::new();
         }
-        // Programme mit Administratorrechten lassen sich nicht öffnen: dann bleibt der Name leer.
+        // Programme mit Administratorrechten lassen sich nicht öffnen: UIPI blockiert dort ohnehin SendInput.
+        // Mit "<elevated>" werden erhöhte Fenster sicher ausgenommen, statt dort Tasten zu verschlucken.
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return String::new();
+            return "<elevated>".to_string();
         };
         let mut buf = [0u16; 520];
         let mut len = buf.len() as u32;
@@ -198,14 +195,15 @@ fn key_text(vk: u32, scan: u32, shift: bool, altgr: bool) -> (String, bool) {
         }
         let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
         let layout = GetKeyboardLayout(thread);
-        let mut buf = [0u16; 8];
+        let mut buf = [0u16; 16];
         let n = ToUnicodeEx(vk, scan, &state, &mut buf, 0x4, Some(layout));
         if n < 0 {
             (String::new(), true)
         } else if n == 0 {
             (String::new(), false)
         } else {
-            (String::from_utf16_lossy(&buf[..n as usize]), false)
+            let len = (n as usize).min(buf.len());
+            (String::from_utf16_lossy(&buf[..len]), false)
         }
     }
 }
@@ -218,17 +216,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             let vk = kb.vkCode;
             let ours = kb.dwExtraInfo == MAGIC;
-            if !ours && !is_modifier(vk) {
-                if let Ok(guard) = HANDLER.read() {
-                    if let Some(handler) = guard.as_ref() {
-                        let ev = build_event(vk, kb.scanCode);
-                        // Ein Fehler im Handler darf nie die App beenden (dieser Rückruf darf nicht abstürzen)
-                        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(Raw::Key(ev))))
-                            .unwrap_or(TapAnswer::Keep);
-                        if matches!(answer, TapAnswer::Drop) {
-                            return LRESULT(1); // Taste verschlucken
-                        }
-                    }
+            if !ours
+                && !is_modifier(vk)
+                && let Ok(guard) = HANDLER.read()
+                && let Some(handler) = guard.as_ref()
+            {
+                let ev = build_event(vk, kb.scanCode);
+                // Ein Fehler im Handler darf nie die App beenden (dieser Rückruf darf nicht abstürzen)
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(Raw::Key(ev))))
+                    .unwrap_or(TapAnswer::Keep);
+                if matches!(answer, TapAnswer::Drop) {
+                    return LRESULT(1); // Taste verschlucken
                 }
             }
         }
@@ -237,12 +235,17 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 fn build_event(vk: u32, scan: u32) -> KeyEvent {
-    let shift = is_down(VK_SHIFT);
+    let shift = is_down(VK_SHIFT) || is_down(VK_LSHIFT) || is_down(VK_RSHIFT);
     let ctrl_down = is_down(VK_LCONTROL) || is_down(VK_RCONTROL);
+    let win_down = is_down(VK_LWIN) || is_down(VK_RWIN);
     // AltGr (rechte Alt-Taste) meldet Windows als Strg + Alt: das ist keine Tastenkombination, sondern ein Zeichen.
     let altgr = is_down(VK_RMENU) && ctrl_down;
     let cmd = ctrl_down && !altgr;
     let alt = is_down(VK_LMENU);
+    if win_down {
+        DEAD_KEY_WORD.store(false, Ordering::Relaxed);
+        return KeyEvent { kind: Kind::Navigation, text: String::new(), cmd: false, ctrl: false, alt: false, shift };
+    }
     let mut kind = classify(vk);
     let mut text = String::new();
     // Zeichen nur, wenn keine Tastenkombination gedrückt ist
@@ -268,12 +271,11 @@ fn build_event(vk: u32, scan: u32) -> KeyEvent {
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == 0 {
         let msg = wparam.0 as u32;
-        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
-            if let Ok(guard) = HANDLER.read() {
-                if let Some(handler) = guard.as_ref() {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(Raw::Mouse)));
-                }
-            }
+        if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN)
+            && let Ok(guard) = HANDLER.read()
+            && let Some(handler) = guard.as_ref()
+        {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(Raw::Mouse)));
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -289,7 +291,10 @@ pub fn run_tap(handler: impl Fn(Raw) -> TapAnswer + Send + Sync + 'static) -> Re
         let module = GetModuleHandleW(PCWSTR::null()).map_err(|_| ())?;
         let instance = HINSTANCE(module.0);
         let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance), 0).map_err(|_| ())?;
-        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance), 0).map_err(|_| ())?;
+        let Ok(mouse) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance), 0) else {
+            let _ = UnhookWindowsHookEx(keyboard);
+            return Err(());
+        };
         start_password_watcher();
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -368,22 +373,70 @@ pub fn backspaces(n: usize) {
     send(&inputs);
 }
 
+/// Zerlegt Text an Zeilenumbrüchen (\r\n, \n, \r), damit jeder Umbruch genau eine Return-Taste sendet.
+fn split_lines(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            parts.push(&s[start..i]);
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else if bytes[i] == b'\n' {
+            parts.push(&s[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Zerlegt UTF-16 in Stücke bis `max_units`, ohne Surrogate-Pairs (z. B. Emojis) zu teilen.
+fn utf16_chunks(utf16: &[u16], max_units: usize) -> Vec<&[u16]> {
+    let max_units = max_units.max(2);
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < utf16.len() {
+        let mut end = (start + max_units).min(utf16.len());
+        if end < utf16.len() && (0xD800..=0xDBFF).contains(&utf16[end - 1]) {
+            end -= 1;
+        }
+        out.push(&utf16[start..end]);
+        start = end;
+    }
+    out
+}
+
 /// Text tippen. Jedes Zeichen geht als Unicode-Zeichen raus, das funktioniert auf jeder Tastaturbelegung.
 pub fn type_text(s: &str) {
-    let mut inputs = Vec::new();
-    for unit in s.encode_utf16() {
-        if unit == u16::from(b'\n') || unit == u16::from(b'\r') {
-            if !inputs.is_empty() {
-                send(&inputs);
-                inputs.clear();
-            }
+    let lines = split_lines(s);
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
             tap_key(KEY_RETURN);
+        }
+        if line.is_empty() {
             continue;
         }
-        inputs.push(key_input(0, unit, KEYEVENTF_UNICODE));
-        inputs.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        let utf16: Vec<u16> = line.encode_utf16().collect();
+        // Max. 100 UTF-16-Einheiten (= 200 INPUT-Events) pro Paket, ohne Surrogate-Pairs zu trennen.
+        for chunk in utf16_chunks(&utf16, 100) {
+            let mut inputs = Vec::with_capacity(chunk.len() * 2);
+            for &unit in chunk {
+                inputs.push(key_input(0, unit, KEYEVENTF_UNICODE));
+                inputs.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+            }
+            send(&inputs);
+        }
     }
-    send(&inputs);
 }
 
 fn ctrl_combo(letter: u16) {
@@ -433,5 +486,21 @@ mod tests {
         assert_eq!(classify(0x31), Kind::Digit(1));
         assert_eq!(classify(0x33), Kind::Digit(3));
         assert_eq!(classify(0x41), Kind::Other);
+    }
+
+    #[test]
+    fn split_lines_treats_crlf_as_single_break() {
+        assert_eq!(split_lines("Hallo\r\nWelt"), vec!["Hallo", "Welt"]);
+        assert_eq!(split_lines("A\r\nB\nC\r"), vec!["A", "B", "C", ""]);
+    }
+
+    #[test]
+    fn utf16_chunks_never_split_surrogate_pairs() {
+        let text = format!("{}😀ok", "a".repeat(99));
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let chunks = utf16_chunks(&utf16, 100);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 99);
+        assert_eq!(String::from_utf16(chunks[1]).unwrap(), "😀ok");
     }
 }

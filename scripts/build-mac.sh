@@ -46,9 +46,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "4/4 Lokal signieren (ohne Apple-Konto)"
-# Mit eigenem Zertifikat bleibt die Freigabe „Bedienungshilfen“ bei Updates erhalten.
-if security find-certificate -c "Tippfix lokal" >/dev/null 2>&1; then
+echo "4/4 Signieren"
+# Developer ID bevorzugen (damit Hardened Runtime + Bedienungshilfen-Freigabe bei Updates stabil bleiben),
+# sonst lokales Zertifikat "Tippfix lokal" oder Ad-hoc.
+DEV_ID="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+if [[ -n "$DEV_ID" ]]; then
+  codesign --force --deep --options runtime --timestamp --sign "$DEV_ID" --identifier local.tippfix.app "$APP"
+elif security find-certificate -c "Tippfix lokal" >/dev/null 2>&1; then
   codesign --force --deep --sign "Tippfix lokal" --identifier local.tippfix.app "$APP"
 else
   codesign --force --deep --sign - --identifier local.tippfix.app "$APP"

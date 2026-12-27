@@ -10,7 +10,8 @@ STAGE="$(mktemp -d)/Tippfix"
 mkdir -p "$STAGE/models"
 
 rsync -a \
-  --exclude 'target' --exclude '.DS_Store' --exclude 'vendor' --exclude 'models' \
+  --exclude '.git' --exclude 'dist' --exclude 'target' --exclude '.DS_Store' \
+  --exclude 'vendor' --exclude 'models' \
   --exclude 'data/download' --exclude 'data/eval' --exclude 'docs' \
   "$ROOT/" "$STAGE/"
 
