@@ -29,7 +29,7 @@ Damit sich Betriebssystem und Tippfix beim Tippen nicht gegenseitig überschreib
 ## Build & Installation
 
 ### macOS (Apple Silicon – fertiger Installer)
-1. **`Tippfix-0.1.0-arm64.pkg`** unter [GitHub Releases](https://github.com/neatsemoski/Tippfix-Public/releases) herunterladen und installieren (Developer-ID-signiert & von Apple notarisiert, macOS 13+ Apple Silicon).
+1. **`Tippfix-0.1.1-arm64.pkg`** unter [GitHub Releases](https://github.com/neatsemoski/Tippfix-Public/releases) herunterladen und installieren (Developer-ID-signiert & von Apple notarisiert, macOS 13+ Apple Silicon).
    - Enthält `Tippfix.app` (`/Applications/Tippfix.app`), Hunspell-Wörterbücher und `llama-server` (`arm64`).
 2. Ein passendes **`.gguf`-Sprachmodell** herunterladen und in `~/Library/Application Support/Tippfix/models/` ablegen (der Ordner wird beim ersten Start automatisch erstellt).
    - Ohne Modell läuft die sofortige Wörterbuch-Korrektur bereits out of the box; mit Modell kommt die lokale KI-Satzkorrektur dazu.
