@@ -315,14 +315,12 @@ impl Typer {
 
     /// Gibt es unsichere Wörter, über die die KI entscheiden soll?
     pub fn ai_job(&self, engine: &Engine) -> Option<AiJob> {
-        if let Some(job) = self.completed_sentence_job() {
-            if self.pending.first().is_none_or(|pending| pending.offset >= job.range_start) {
-                return Some(job);
-            }
+        if let Some(job) = self.completed_sentence_job()
+            && self.pending.first().is_none_or(|pending| pending.offset >= job.range_start)
+        {
+            return Some(job);
         }
-        let Some(first) = self.pending.first() else {
-            return None;
-        };
+        let first = self.pending.first()?;
         // Satzanfang vor dem ersten unsicheren Wort suchen
         let mut start = first.offset.min(self.screen.len());
         while start > 0 {

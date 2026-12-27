@@ -4,6 +4,7 @@ set -e
 ROOT="${0:A:h:h}"
 HOME_DIR="$HOME/Library/Application Support/Tippfix"
 APP="$HOME/Applications/Tippfix.app"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/app/Cargo.toml" | head -n 1)"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 echo "1/4 App bauen"
@@ -17,7 +18,7 @@ for f in de_DE_frami.aff de_DE_frami.dic en_US.aff en_US.dic en_GB.aff en_GB.dic
 done
 # KI-Programm und Modell: Verknüpfung statt Kopie (spart 7 GB)
 ln -sfn "$ROOT/vendor/llama.cpp/llama-b12374" "$HOME_DIR/llama"
-for m in "$ROOT"/models/*.gguf; do ln -sf "$m" "$HOME_DIR/models/${m:t}"; done
+for m in "$ROOT"/models/*.gguf(N); do ln -sf "$m" "$HOME_DIR/models/${m:t}"; done
 # Links, deren Modell im Projekt nicht mehr liegt, entfernen (nur die Links, nie die Modelldateien).
 # Ein toter Link hatte am 22.11.2026 die KI lahmgelegt.
 for l in "$HOME_DIR"/models/*.gguf(N); do
@@ -27,7 +28,7 @@ done
 echo "3/4 App-Paket bauen: $APP"
 mkdir -p "$APP/Contents/MacOS"
 cp "$ROOT/app/target/release/tippfix" "$APP/Contents/MacOS/Tippfix"
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -36,8 +37,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Tippfix</string>
   <key>CFBundleExecutable</key><string>Tippfix</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHumanReadableCopyright</key><string>Nur für den eigenen Gebrauch.</string>

@@ -5,16 +5,17 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 9931;
 
 pub fn key() -> String {
     let path = home().join("llm.key");
-    if let Ok(k) = std::fs::read_to_string(&path) {
-        if k.trim().len() >= 32 {
-            return k.trim().to_string();
-        }
+    if let Ok(k) = std::fs::read_to_string(&path)
+        && k.trim().len() >= 32
+    {
+        return k.trim().to_string();
     }
     let mut bytes = [0u8; 24];
     fill_random(&mut bytes);
@@ -62,7 +63,7 @@ fn pick_model(dir: &Path, ram_gb: u64) -> Option<PathBuf> {
         .filter(|p| p.extension().is_some_and(|x| x == "gguf") && !p.to_string_lossy().contains("mmproj"))
         .filter_map(|p| {
             let meta = std::fs::metadata(&p).ok()?; // folgt Links; ohne Ziel: Fehler, also überspringen
-            meta.is_file().then(|| (meta.len(), p))
+            meta.is_file().then_some((meta.len(), p))
         })
         .collect();
     // nach Dateigröße sortieren: klein zuerst
@@ -77,10 +78,10 @@ fn ram_gb() -> u64 {
     #[cfg(target_os = "macos")]
     {
         let out = Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output();
-        if let Ok(o) = out {
-            if let Ok(b) = String::from_utf8_lossy(&o.stdout).trim().parse::<u64>() {
-                return b / (1024 * 1024 * 1024);
-            }
+        if let Ok(o) = out
+            && let Ok(b) = String::from_utf8_lossy(&o.stdout).trim().parse::<u64>()
+        {
+            return b / (1024 * 1024 * 1024);
         }
     }
     #[cfg(windows)]
@@ -133,7 +134,10 @@ fn ensure_port_available(port: u16) -> Result<(), String> {
 
 /// Startet den eigenen Server und wartet, bis er bereit ist.
 /// Gibt `(None, None)` zurück, wenn schon ein eigenes KI-Programm von früher läuft: das wird weiterverwendet.
-pub fn start() -> Result<(Option<Child>, Option<String>), String> {
+pub fn start(shutting_down: &AtomicBool) -> Result<(Option<Child>, Option<String>), String> {
+    if shutting_down.load(Ordering::SeqCst) {
+        return Err("App wird beendet".into());
+    }
     let key = key();
     if is_our_server_at(PORT, &key) {
         return Ok((None, None));
@@ -175,10 +179,10 @@ pub fn start() -> Result<(Option<Child>, Option<String>), String> {
             for line in reader.lines().map_while(Result::ok) {
                 if keep_err.load(std::sync::atomic::Ordering::Relaxed) {
                     let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        if let Ok(mut slot) = last_err.lock() {
-                            *slot = trimmed.chars().take(160).collect();
-                        }
+                    if !trimmed.is_empty()
+                        && let Ok(mut slot) = last_err.lock()
+                    {
+                        *slot = trimmed.chars().take(160).collect();
                     }
                 }
             }
@@ -186,6 +190,12 @@ pub fn start() -> Result<(Option<Child>, Option<String>), String> {
     }
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(120) {
+        if shutting_down.load(Ordering::SeqCst) {
+            keep_err.store(false, Ordering::Relaxed);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("App wird beendet".into());
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -197,15 +207,22 @@ pub fn start() -> Result<(Option<Child>, Option<String>), String> {
                 };
             }
             Ok(None) => {}
-            Err(e) => return Err(format!("KI-Programmstatus kann nicht geprüft werden: {e}")),
+            Err(e) => {
+                keep_err.store(false, Ordering::Relaxed);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("KI-Programmstatus kann nicht geprüft werden: {e}"));
+            }
         }
         if healthy() {
-            keep_err.store(false, std::sync::atomic::Ordering::Relaxed);
+            keep_err.store(false, Ordering::Relaxed);
             return Ok((Some(child), model_name));
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    keep_err.store(false, std::sync::atomic::Ordering::Relaxed);
+    keep_err.store(false, Ordering::Relaxed);
+    let _ = child.kill();
+    let _ = child.wait();
     Err("KI-Programm antwortet nicht".into())
 }
 

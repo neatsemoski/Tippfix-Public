@@ -32,10 +32,18 @@ pub fn has_accessibility() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+fn spawn_reaped(mut cmd: std::process::Command) {
+    if let Ok(mut child) = cmd.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 pub fn open_accessibility_settings() {
-    let _ = std::process::Command::new("open")
-        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-        .spawn();
+    let mut cmd = std::process::Command::new("open");
+    cmd.arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
+    spawn_reaped(cmd);
 }
 
 /// Ist gerade ein Passwortfeld aktiv? (macOS schaltet dann „sichere Eingabe“ ein.)
@@ -91,16 +99,19 @@ pub fn wait_modifiers_released() {}
 
 /// Textdatei im Standard-Editor öffnen.
 pub fn open_text_file(path: &std::path::Path) {
-    let _ = std::process::Command::new("open").arg("-e").arg(path).spawn();
+    let mut cmd = std::process::Command::new("open");
+    cmd.arg("-e").arg(path);
+    spawn_reaped(cmd);
 }
 
 static TAP_PORT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 fn event_text(ev: &CGEvent) -> String {
-    let mut buf = [0u16; 8];
+    let mut buf = [0u16; 16];
     let mut n: c_ulong = 0;
-    unsafe { CGEventKeyboardGetUnicodeString(ev.as_ptr() as *mut c_void, 8, &mut n, buf.as_mut_ptr()) };
-    String::from_utf16_lossy(&buf[..n as usize])
+    unsafe { CGEventKeyboardGetUnicodeString(ev.as_ptr() as *mut c_void, buf.len() as c_ulong, &mut n, buf.as_mut_ptr()) };
+    let len = (n as usize).min(buf.len());
+    String::from_utf16_lossy(&buf[..len])
 }
 
 /// Startet das Mitlesen. Läuft für immer im aufrufenden Thread.
@@ -159,6 +170,7 @@ pub fn run_tap(handler: impl Fn(Raw) -> TapAnswer + Send + 'static) -> Result<()
     CFRunLoop::get_current().add_source(&src, unsafe { kCFRunLoopCommonModes });
     tap.enable();
     CFRunLoop::run_current();
+    TAP_PORT.store(std::ptr::null_mut(), Ordering::SeqCst);
     Ok(())
 }
 
@@ -220,6 +232,22 @@ fn split_lines(s: &str) -> Vec<&str> {
     parts
 }
 
+/// Zerlegt UTF-16 in Stücke bis `max_units`, ohne Surrogate-Pairs (z. B. Emojis) zu teilen.
+fn utf16_chunks(utf16: &[u16], max_units: usize) -> Vec<&[u16]> {
+    let max_units = max_units.max(2);
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < utf16.len() {
+        let mut end = (start + max_units).min(utf16.len());
+        if end < utf16.len() && (0xD800..=0xDBFF).contains(&utf16[end - 1]) {
+            end -= 1;
+        }
+        out.push(&utf16[start..end]);
+        start = end;
+    }
+    out
+}
+
 /// Text tippen (in Stücken, weil macOS pro Tastendruck nur wenige Zeichen erlaubt).
 pub fn type_text(s: &str) {
     let lines = split_lines(s);
@@ -232,7 +260,7 @@ pub fn type_text(s: &str) {
             continue;
         }
         let utf16: Vec<u16> = line.encode_utf16().collect();
-        for chunk in utf16.chunks(16) {
+        for chunk in utf16_chunks(&utf16, 16) {
             post(0, true, Some(chunk), CGEventFlags::CGEventFlagNull);
             post(0, false, Some(chunk), CGEventFlags::CGEventFlagNull);
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -288,5 +316,16 @@ mod tests {
         assert_eq!(split_lines("Hallo\nWelt"), vec!["Hallo", "Welt"]);
         assert_eq!(split_lines("A\r\nB\rC\n"), vec!["A", "B", "C", ""]);
         assert_eq!(split_lines("einzeilig"), vec!["einzeilig"]);
+    }
+
+    #[test]
+    fn utf16_chunks_never_split_surrogate_pairs() {
+        // 15 ASCII-Zeichen + Emoji (2 UTF-16-Einheiten) -> Grenze 15/16 würde das Surrogate-Pair teilen
+        let text = "123456789012345😀ok";
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let chunks = utf16_chunks(&utf16, 16);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(String::from_utf16(chunks[0]).unwrap(), "123456789012345");
+        assert_eq!(String::from_utf16(chunks[1]).unwrap(), "😀ok");
     }
 }

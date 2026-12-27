@@ -51,6 +51,7 @@ struct Shared {
     llm: OnceLock<Llm>,
     llm_state: Mutex<String>,
     busy: AtomicBool,
+    shutting_down: AtomicBool,
     ai_tried: AtomicU64,
     tap_ok: AtomicBool,
     rewrite_tx: Mutex<Option<mpsc::Sender<()>>>,
@@ -59,9 +60,10 @@ struct Shared {
 struct BusyGuard<'a>(&'a AtomicBool);
 
 impl<'a> BusyGuard<'a> {
-    fn acquire(flag: &'a AtomicBool) -> Self {
-        flag.store(true, Ordering::SeqCst);
-        BusyGuard(flag)
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| BusyGuard(flag))
     }
 }
 
@@ -79,38 +81,45 @@ fn perform(edit: &Edit) {
     }
 }
 
-fn blocked(sh: &Shared) -> bool {
+/// Prüft Pause, ausgenommene Apps und Passwortfelder (ohne `busy`, für laufende eigene Aktionen).
+fn blocked_context(sh: &Shared) -> bool {
     let (paused, excluded) = {
         let s = lock(&sh.settings);
         let front = lock(&sh.front_app);
         (s.paused, s.is_excluded(&front))
     };
-    paused || excluded || sh.busy.load(Ordering::SeqCst) || os::secure_input()
+    paused || excluded || os::secure_input()
+}
+
+fn blocked(sh: &Shared) -> bool {
+    blocked_context(sh) || sh.busy.load(Ordering::SeqCst)
 }
 
 /// Wird für jede Taste aufgerufen. Muss schnell sein.
 fn on_key(sh: &Shared, k: os::KeyEvent) -> os::TapAnswer {
     use os::TapAnswer::{Drop, Keep};
-    // ⌥⌘J (Mac) bzw. Strg+Alt+J (Windows): Umformulieren
+    if blocked(sh) {
+        lock(&sh.typer).reset(false);
+        return Keep;
+    }
+    // ⌥⌘J (Mac) bzw. Strg+Alt+J (Windows): Umformulieren (nur wenn nicht pausiert/ausgenommen/Passwortfeld)
     if k.cmd && k.alt && !k.ctrl && k.kind == Kind::J {
         if let Some(tx) = lock(&sh.rewrite_tx).as_ref() {
             let _ = tx.send(());
         }
         return Drop;
     }
-    if blocked(sh) {
-        lock(&sh.typer).reset(false);
-        return Keep;
-    }
     let mut typer = lock(&sh.typer);
     // ⌥1–3 (Mac) bzw. Alt+1–3 (Windows): Vorschlag übernehmen, nur wenn gerade einer angezeigt wird
-    if let Kind::Digit(d) = k.kind {
-        if k.alt && !k.cmd && !k.ctrl && !show_suggestions(sh, &typer).is_empty() {
-            if let Some(edit) = typer.apply_suggestion(usize::from(d) - 1) {
-                perform(&edit);
-                return Drop;
-            }
-        }
+    if let Kind::Digit(d) = k.kind
+        && k.alt
+        && !k.cmd
+        && !k.ctrl
+        && !show_suggestions(sh, &typer).is_empty()
+        && let Some(edit) = typer.apply_suggestion(usize::from(d) - 1)
+    {
+        perform(&edit);
+        return Drop;
     }
     let keys: Vec<Key> = if k.cmd || k.ctrl {
         // ⌘Z bzw. Strg+Z: Korrektur zurücknehmen. Jede andere Kombination: Schreibposition unbekannt.
@@ -262,6 +271,9 @@ fn ai_tick(sh: &'static Shared) {
     if t.last_input.elapsed() < Duration::from_millis(250) || blocked(sh) {
         return;
     }
+    let Some(_busy) = BusyGuard::try_acquire(&sh.busy) else {
+        return;
+    };
     let edit = if job.sentence_correction {
         let edit = corrected_sentence.as_deref().and_then(|text| t.apply_sentence_ai(&job, text));
         if edit.is_none() {
@@ -271,8 +283,8 @@ fn ai_tick(sh: &'static Shared) {
     } else {
         t.apply_ai(&job, &fixes)
     };
+    drop(t);
     if let Some(edit) = edit {
-        let _busy = BusyGuard::acquire(&sh.busy);
         perform(&edit);
     }
 }
@@ -282,9 +294,15 @@ const REWRITE_RULES: &str = " Antworte nur mit dem neuen Text, ohne Anführungsz
 /// ⌥⌘J: markierten Text (oder den letzten Satz) umformulieren.
 fn rewrite(sh: &'static Shared) {
     let Some(llm) = sh.llm.get() else { return };
-    let _busy = BusyGuard::acquire(&sh.busy);
+    if blocked_context(sh) {
+        return;
+    }
+    let Some(_busy) = BusyGuard::try_acquire(&sh.busy) else { return };
     std::thread::sleep(Duration::from_millis(300)); // bis die Umformulieren-Tasten losgelassen sind
     os::wait_modifiers_released();
+    if blocked_context(sh) {
+        return;
+    }
     let mode: RewriteMode = lock(&sh.settings).rewrite_mode;
     let system = format!("{}{}", mode.prompt(), REWRITE_RULES);
     let mut cb = arboard::Clipboard::new().ok();
@@ -306,11 +324,14 @@ fn rewrite(sh: &'static Shared) {
     if let Some(sel) = selection {
         let tokens = (sel.chars().count() as u32) + 64;
         if let Ok(new) = llm.chat(&system, &sel, tokens) {
-            if let Some(c) = cb.as_mut() {
-                let _ = c.set_text(new);
+            let new = new.trim();
+            if !new.is_empty() && !blocked_context(sh) {
+                if let Some(c) = cb.as_mut() {
+                    let _ = c.set_text(new.to_string());
+                }
+                os::paste_clipboard();
+                std::thread::sleep(Duration::from_millis(500));
             }
-            os::paste_clipboard();
-            std::thread::sleep(Duration::from_millis(500));
         }
     } else {
         let snap = {
@@ -322,12 +343,22 @@ fn rewrite(sh: &'static Shared) {
             let trailing = &text[body.len()..];
             let tokens = (body.chars().count() as u32) + 64;
             if let Ok(new) = llm.chat(&system, body, tokens) {
-                let mut t = lock(&sh.typer);
-                if t.generation == g {
-                    let full = format!("{}{}", new.trim(), trailing);
-                    os::backspaces(removed);
-                    os::type_text(&full);
-                    t.replaced_tail(removed, &full);
+                let new = new.trim();
+                if !new.is_empty() && !blocked_context(sh) {
+                    let full = format!("{new}{trailing}");
+                    let should_type = {
+                        let mut t = lock(&sh.typer);
+                        if t.generation == g {
+                            t.replaced_tail(removed, &full);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_type {
+                        os::backspaces(removed);
+                        os::type_text(&full);
+                    }
                 }
             }
         }
@@ -415,6 +446,7 @@ fn main() {
         llm: OnceLock::new(),
         llm_state: Mutex::new("KI startet …".into()),
         busy: AtomicBool::new(false),
+        shutting_down: AtomicBool::new(false),
         ai_tried: AtomicU64::new(u64::MAX),
         tap_ok: AtomicBool::new(false),
         rewrite_tx: Mutex::new(None),
@@ -422,8 +454,15 @@ fn main() {
 
     // KI-Programm starten
     let child: &'static Mutex<Option<std::process::Child>> = Box::leak(Box::new(Mutex::new(None)));
-    std::thread::spawn(move || match llm_server::start() {
+    std::thread::spawn(move || match llm_server::start(&sh.shutting_down) {
         Ok((c, model_name)) => {
+            if sh.shutting_down.load(Ordering::SeqCst) {
+                if let Some(mut proc) = c {
+                    let _ = proc.kill();
+                    let _ = proc.wait();
+                }
+                return;
+            }
             // None: ein eigenes KI-Programm von früher läuft schon und wird weiterverwendet
             let msg = match (&c, model_name.as_deref()) {
                 (Some(_), Some(name)) => format!("KI gestartet ({name})"),
@@ -431,13 +470,15 @@ fn main() {
                 (None, _) => "KI von früher weiterverwendet".to_string(),
             };
             log::event(&msg);
-            *lock(&child) = c;
+            *lock(child) = c;
             let _ = sh.llm.set(Llm::new(llm_server::PORT, llm_server::key()));
             *lock(&sh.llm_state) = "KI bereit".into();
         }
         Err(e) => {
-            log::event(&format!("KI aus: {e}"));
-            *lock(&sh.llm_state) = format!("KI aus: {e}");
+            if !sh.shutting_down.load(Ordering::SeqCst) {
+                log::event(&format!("KI aus: {e}"));
+                *lock(&sh.llm_state) = format!("KI aus: {e}");
+            }
         }
     });
 
@@ -529,39 +570,60 @@ fn main() {
 
     let mut tray: Option<tray_icon::TrayIcon> = None;
     let mut last_title = String::new();
+    let mut last_state = String::new();
+    let stop_llm = |sh: &Shared, child: &Mutex<Option<std::process::Child>>| {
+        sh.shutting_down.store(true, Ordering::SeqCst);
+        if let Some(mut c) = lock(child).take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    };
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(200));
-        if let Event::NewEvents(StartCause::Init) = event {
-            let builder = tray_icon::TrayIconBuilder::new();
-            // Mac: schwarzes Schablonen-Symbol, das macOS passend einfärbt. Windows: farbiges Symbol.
-            #[cfg(target_os = "macos")]
-            let builder = builder.with_icon_templated(icon());
-            #[cfg(not(target_os = "macos"))]
-            let builder = builder.with_icon(icon());
-            tray = builder
-                .with_menu(Box::new(menu.clone()))
-                .with_tooltip("Tippfix")
-                .build()
-                .ok();
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                let builder = tray_icon::TrayIconBuilder::new();
+                // Mac: schwarzes Schablonen-Symbol, das macOS passend einfärbt. Windows: farbiges Symbol.
+                #[cfg(target_os = "macos")]
+                let builder = builder.with_icon_templated(icon());
+                #[cfg(not(target_os = "macos"))]
+                let builder = builder.with_icon(icon());
+                tray = builder
+                    .with_menu(Box::new(menu.clone()))
+                    .with_tooltip("Tippfix")
+                    .build()
+                    .ok();
+            }
+            Event::LoopDestroyed => {
+                stop_llm(sh, child);
+                return;
+            }
+            _ => {}
         }
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             let mut s = lock(&sh.settings);
+            let mut dirty = false;
             if ev.id == pause.id() {
                 s.paused = pause.is_checked();
+                dirty = true;
             } else if ev.id == ai.id() {
                 s.ai_fix = ai.is_checked();
+                dirty = true;
             } else if let Some(i) = modes.iter().position(|m| m.id() == &ev.id) {
                 s.rewrite_mode = RewriteMode::ALL[i];
                 for (j, m) in modes.iter().enumerate() {
                     m.set_checked(i == j);
                 }
+                dirty = true;
             } else if ev.id == exclude.id() {
                 let app = lock(&sh.last_other_app).clone();
                 if !app.is_empty() && !s.excluded.contains(&app) {
                     s.excluded.push(app);
+                    dirty = true;
                 }
             } else if ev.id == reset_ex.id() {
                 s.reset_excluded();
+                dirty = true;
             } else if ev.id == words.id() {
                 let f = settings::user_words_file();
                 if !f.exists() {
@@ -574,20 +636,23 @@ fn main() {
                 os::open_text_file(&log::file());
             } else if ev.id == quit.id() {
                 log::event("Ende: über das Menü beendet");
-                if let Some(mut c) = lock(&child).take() {
-                    let _ = c.kill();
-                }
+                stop_llm(sh, child);
                 *control_flow = ControlFlow::Exit;
             }
-            s.save();
+            if dirty {
+                s.save();
+            }
         }
-        // Status und Titel
+        // Status und Titel (nur bei Änderung an AppKit weiterreichen)
         let state = if !sh.tap_ok.load(Ordering::SeqCst) {
             "⚠︎ Freigabe „Bedienungshilfen“ fehlt".to_string()
         } else {
             format!("Tippfix läuft · {}{}", lock(&sh.llm_state), os::extra_status())
         };
-        status.set_text(&state);
+        if state != last_state {
+            status.set_text(&state);
+            last_state = state;
+        }
         let title = if !sh.tap_ok.load(Ordering::SeqCst) {
             "⚠︎".to_string()
         } else if sh.busy.load(Ordering::SeqCst) {
@@ -617,4 +682,21 @@ fn main() {
             last_title = title;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BusyGuard;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn busy_guard_is_mutually_exclusive_and_resets_on_drop() {
+        let flag = AtomicBool::new(false);
+        let guard = BusyGuard::try_acquire(&flag).expect("first acquire succeeds");
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(BusyGuard::try_acquire(&flag).is_none());
+        drop(guard);
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(BusyGuard::try_acquire(&flag).is_some());
+    }
 }

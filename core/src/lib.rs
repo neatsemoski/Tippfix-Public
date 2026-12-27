@@ -291,10 +291,10 @@ impl Engine {
             return Verdict::Ok;
         }
         let cands = self.candidates(word, sentence_start, lang);
-        if slip_possible {
-            if let Some(fix) = self.pick_umlaut_slip(word, &cands) {
-                return Verdict::AutoFix(fix);
-            }
+        if slip_possible
+            && let Some(fix) = self.pick_umlaut_slip(word, &cands)
+        {
+            return Verdict::AutoFix(fix);
         }
         self.decide(word, sentence_start, &cands)
     }
@@ -564,17 +564,9 @@ impl Engine {
             return None;
         }
 
-        let original_raw_cores: Vec<&str> = original_words
-            .iter()
-            .map(|word| split_punct(word).1)
-            .filter(|word| !word.is_empty())
-            .collect();
+        let (original_raw_cores, orig_starts_sentence) = extract_word_cores(&original_words);
         let original_cores: Vec<String> = original_raw_cores.iter().map(|word| word.to_lowercase()).collect();
-        let corrected_raw_cores: Vec<&str> = corrected_words
-            .iter()
-            .map(|word| split_punct(word).1)
-            .filter(|word| !word.is_empty())
-            .collect();
+        let (corrected_raw_cores, corr_starts_sentence) = extract_word_cores(&corrected_words);
         let corrected_cores: Vec<String> = corrected_raw_cores.iter().map(|word| word.to_lowercase()).collect();
         if original_cores.is_empty() || corrected_cores.is_empty() {
             *reject_reason = Some("leere_kerne".to_string());
@@ -600,7 +592,8 @@ impl Engine {
                     let old = &original_cores[old_index];
                     let new = &corrected_cores[new_index];
                     let new_original = corrected_raw_cores[new_index];
-                    let starts_sentence = old_index == 0;
+                    let starts_sentence = orig_starts_sentence[old_index];
+                    let new_starts_sentence = corr_starts_sentence[new_index];
                     let source_is_capitalized = original_raw_cores[old_index]
                         .chars()
                         .next()
@@ -613,7 +606,7 @@ impl Engine {
                     let hard_capitalized_block =
                         source_is_capitalized && !starts_sentence && !compound_join && !compound_split && lang != Lang::De;
                     if hard_capitalized_block
-                        || (!self.is_valid_in_lang(new_original, new_index == 0, lang) && !compound_join)
+                        || (!self.is_valid_in_lang(new_original, new_starts_sentence, lang) && !compound_join)
                         || (!plausible_sentence_replacement(
                             old,
                             new,
@@ -633,7 +626,7 @@ impl Engine {
                     // Getrenntschreibung: eingefügtes Wort bildet mit einem Nachbarn exakt ein Originalwort
                     // (z. B. gutes + beispiel == gutesbeispiel), daher auch ohne Funktionswort erlauben.
                     let compound_split = is_part_of_compound_split(new_index, &original_cores, &corrected_cores);
-                    if !self.is_valid_in_lang(corrected_raw_cores[new_index], new_index == 0, lang)
+                    if !self.is_valid_in_lang(corrected_raw_cores[new_index], corr_starts_sentence[new_index], lang)
                         || (!is_function_word(new) && !compound_split)
                     {
                         *reject_reason = Some(format!("insert({new})"));
@@ -670,7 +663,9 @@ impl Engine {
                 if orig_cap && !corr_cap {
                     // Kleinschreiben nur erlauben, wenn die kleingeschriebene Form in der Sprache gültig ist
                     // und das ursprüngliche Wort kein unbekannter Eigenname war.
-                    if !self.is_valid_in_lang(corr_raw, false, lang) || !self.is_valid_in_lang(orig_raw, oi == 0, lang) {
+                    if !self.is_valid_in_lang(corr_raw, false, lang)
+                        || !self.is_valid_in_lang(orig_raw, orig_starts_sentence[oi], lang)
+                    {
                         *reject_reason = Some(format!("kapitalisierung({orig_raw}->{corr_raw})"));
                         return None;
                     }
@@ -691,7 +686,10 @@ impl Engine {
         if !self.is_valid(word, sentence_start) {
             return false;
         }
-        self.word_langs(word) & lang_bit(lang) != 0 || self.user_words.contains(&word.to_lowercase())
+        let bit = lang_bit(lang);
+        self.word_langs(word) & bit != 0
+            || (sentence_start && self.word_langs(&lowercase_first(word)) & bit != 0)
+            || self.user_words.contains(&word.to_lowercase())
     }
 
     /// Prüft die Antwort der KI und übernimmt nur sichere Änderungen.
@@ -754,6 +752,23 @@ fn tippfix_debug_enabled() -> bool {
     std::env::var_os("TIPPFIX_DEBUG").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+fn extract_word_cores<'a>(words: &[&'a str]) -> (Vec<&'a str>, Vec<bool>) {
+    let mut cores = Vec::with_capacity(words.len());
+    let mut starts = Vec::with_capacity(words.len());
+    let mut next_starts = true;
+    for &word in words {
+        let (_, core, post) = split_punct(word);
+        if !core.is_empty() {
+            cores.push(core);
+            starts.push(next_starts);
+            next_starts = post.ends_with(['.', '!', '?']);
+        } else if word.ends_with(['.', '!', '?']) {
+            next_starts = true;
+        }
+    }
+    (cores, starts)
+}
+
 #[derive(Clone, Copy, Debug)]
 enum WordEdit {
     Replace(usize, usize),
@@ -768,8 +783,8 @@ fn word_edit_script(original: &[String], corrected: &[String]) -> Vec<WordEdit> 
     for i in 0..rows {
         distance[i * cols] = i;
     }
-    for j in 0..cols {
-        distance[j] = j;
+    for (j, cell) in distance.iter_mut().enumerate().take(cols) {
+        *cell = j;
     }
     for i in 1..rows {
         for j in 1..cols {
@@ -1070,6 +1085,7 @@ If multiple meanings are plausible, leave the wording unchanged. Return only the
 /// - Umlaut ganz weg ("fr" -> "für")
 /// - Umlaut-Punkte vergessen ("fur" -> "für", auch bei Mehrfach-Umlauten wie "überprufung" -> "überprüfung")
 /// - ASCII-Schreibweise ("fuer" -> "für", "ueberpruefung" -> "überprüfung")
+///
 /// Gibt `Some(true)` bei reiner ASCII-Umschreibung (ae/oe/ue/ss), `Some(false)` bei fehlenden Punkten/Umlaut zurück.
 fn match_umlaut_slip(typed: &str, word: &str) -> Option<bool> {
     let lower = word.to_lowercase();
@@ -1103,12 +1119,14 @@ fn match_umlaut_slip(typed: &str, word: &str) -> Option<bool> {
             'ß' => Some(('s', 's')),
             _ => None,
         };
-        if let Some((a, b)) = pair {
-            if ti + 1 < t_chars.len() && t_chars[ti] == a && t_chars[ti + 1] == b {
-                ti += 2;
-                used_ascii = true;
-                continue;
-            }
+        if let Some((a, b)) = pair
+            && ti + 1 < t_chars.len()
+            && t_chars[ti] == a
+            && t_chars[ti + 1] == b
+        {
+            ti += 2;
+            used_ascii = true;
+            continue;
         }
         return None;
     }
@@ -1213,10 +1231,8 @@ pub fn weighted_distance(t: &[char], w: &[char], cutoff: f32) -> Option<f32> {
     };
     let del = |j: usize| -> f32 {
         // vergessen: Zeichen w[j]
-        if j > 0 && w[j - 1] == w[j] {
-            0.4 // Doppelbuchstabe vergessen: "komen"
-        } else if j > 0 && w[j - 1] == 'i' && w[j] == 'e' {
-            0.4 // "ie" als "i": "wider" statt "wieder"
+        if j > 0 && (w[j - 1] == w[j] || (w[j - 1] == 'i' && w[j] == 'e')) {
+            0.4 // Doppelbuchstabe ("komen") oder "ie" als "i" ("wider" statt "wieder")
         } else if j > 0 && w[j] == 'h' && "aeiou".contains(w[j - 1]) {
             0.5 // Dehnungs-h vergessen: "Far" statt "Fahr"
         } else if matches!(w[j], 'ä' | 'ö' | 'ü') {
@@ -1643,6 +1659,14 @@ mod tests {
         assert_eq!(
             engine.apply_sentence_answer("Hute regnet es.", "Heute regnet es."),
             Some("Heute regnet es.".into())
+        );
+        assert_eq!(
+            engine.apply_sentence_answer("Das stimmt. Hute regnet es.", "Das stimmt. Heute regnet es."),
+            Some("Das stimmt. Heute regnet es.".into())
+        );
+        assert_eq!(
+            engine.apply_sentence_answer("That works. Tday it rains.", "That works. Today it rains."),
+            Some("That works. Today it rains.".into())
         );
     }
 }

@@ -1,5 +1,6 @@
 //! Misst das ganze Verfahren an echten Sätzen mit eingebauten Tippfehlern:
 //! 1. Kern korrigiert sofort (sicher), 2. KI entscheidet am Satzende über die unsicheren Wörter.
+//!
 //! Aufruf: cargo run --release --bin eval_llm -- <data_dir> <anzahl_saetze>
 
 use std::path::Path;
@@ -65,7 +66,7 @@ fn main() {
     for (lang, lg) in [("de", Lang::De), ("en", Lang::En)] {
         let text = std::fs::read_to_string(dir.join(format!("eval/{lang}_{}.txt", std::env::var("SET").unwrap_or("correct".into())))).unwrap();
         let sentences: Vec<Vec<String>> = text
-            .split(|c| c == '\n')
+            .split('\n')
             .flat_map(|para| para.split_inclusive(". "))
             .map(|s| s.split_whitespace().map(String::from).collect::<Vec<_>>())
             .filter(|w| (4..=25).contains(&w.len()))

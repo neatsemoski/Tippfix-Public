@@ -166,7 +166,7 @@ fn main() {
                     println!("   {typo:>16} (soll {pick}) -> {v:?}");
                     shown += 1;
                 }
-                st.add(&v, &[pick.clone()], ms);
+                st.add(&v, std::slice::from_ref(pick), ms);
             }
             st.print(&format!("{lang}: {typos} Tippfehler/Wort"));
         }
